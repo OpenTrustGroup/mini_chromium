@@ -110,22 +110,10 @@ void RandBytes(void* output, size_t output_length) {
   }
 
 #if defined(OS_FUCHSIA)
-  char* output_ptr = reinterpret_cast<char*>(output);
-  while (output_length > 0) {
-    // The syscall has a maximum number of bytes that can be read at once.
-    // TODO(scottmg): See ZX-1419, where this may be changed.
-    const size_t requested_bytes_this_pass =
-        std::min(output_length, static_cast<size_t>(ZX_CPRNG_DRAW_MAX_LEN));
-
-    size_t actual;
-    zx_status_t status =
-        zx_cprng_draw(output_ptr, requested_bytes_this_pass, &actual);
-    ZX_CHECK(status == ZX_OK, status) << "zx_cprng_draw";
-
-    DCHECK_GE(output_length, actual);
-    output_length -= actual;
-    output_ptr += actual;
-  }
+  size_t actual;
+  zx_status_t status = zx_cprng_draw(output, output_length, &actual);
+  CHECK(status == ZX_OK) << "zx_cprng_draw failed: " << status;
+  //CHECK(actual == output_length);
 #elif defined(OS_POSIX)
   int fd = GetUrandomFD();
   bool success = ReadFromFD(fd, static_cast<char*>(output), output_length);

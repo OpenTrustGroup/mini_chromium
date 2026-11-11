@@ -78,7 +78,9 @@
               'GCC_VERSION': 'com.apple.compilers.llvm.clang.1_0',
               'WARNING_CFLAGS': [
                 '-Wexit-time-destructors',
+                '-Wextra-semi',
                 '-Wheader-hygiene',
+                '-Wimplicit-fallthrough',
                 '-Wno-selector-type-mismatch',
                 '-Wsign-compare',
                 '-Wstring-conversion',
@@ -154,7 +156,9 @@
           ['clang!=0', {
             'cflags': [
               '-Wexit-time-destructors',
+              '-Wextra-semi',
               '-Wheader-hygiene',
+              '-Wimplicit-fallthrough',
               '-Wsign-compare',
               '-Wstring-conversion',
             ],

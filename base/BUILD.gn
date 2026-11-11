@@ -33,16 +33,25 @@ static_library("base") {
     "metrics/histogram_functions.h",
     "metrics/histogram_macros.h",
     "metrics/persistent_histogram_allocator.h",
+    "numerics/checked_math.h",
+    "numerics/checked_math_impl.h",
+    "numerics/clamped_math.h",
+    "numerics/clamped_math_impl.h",
     "numerics/safe_conversions.h",
+    "numerics/safe_conversions_arm_impl.h",
     "numerics/safe_conversions_impl.h",
     "numerics/safe_math.h",
-    "numerics/safe_math_impl.h",
+    "numerics/safe_math_arm_impl.h",
+    "numerics/safe_math_clang_gcc_impl.h",
+    "numerics/safe_math_shared_impl.h",
     "process/memory.cc",
     "process/memory.h",
+    "process/process_metrics.h",
     "rand_util.cc",
     "rand_util.h",
     "scoped_clear_errno.h",
     "scoped_generic.h",
+    "stl_util.h",
     "strings/string16.cc",
     "strings/string16.h",
     "strings/string_number_conversions.cc",
@@ -68,12 +77,13 @@ static_library("base") {
     "threading/thread_local_storage.h",
   ]
 
-  if (mini_chromium_is_posix) {
+  if (mini_chromium_is_posix || mini_chromium_is_fuchsia) {
     sources += [
       "files/file_util_posix.cc",
       "posix/eintr_wrapper.h",
       "posix/safe_strerror.cc",
       "posix/safe_strerror.h",
+      "process/process_metrics_posix.cc",
       "strings/string_util_posix.h",
       "synchronization/condition_variable_posix.cc",
       "synchronization/lock_impl_posix.cc",
@@ -83,8 +93,6 @@ static_library("base") {
 
   if (mini_chromium_is_mac) {
     sources += [
-      "atomicops_internals_mac.h",
-      "atomicops_internals_x86_msvc.h",
       "mac/close_nocancel.cc",
       "mac/foundation_util.h",
       "mac/foundation_util.mm",
@@ -112,6 +120,7 @@ static_library("base") {
     ]
   } else if (mini_chromium_is_win) {
     sources += [
+      "process/process_metrics_win.cc",
       "strings/string_util_win.cc",
       "strings/string_util_win.h",
       "synchronization/lock_impl_win.cc",

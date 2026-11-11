@@ -17,10 +17,26 @@ if (mini_chromium_is_mac) {
     # older of the SDK version and the build host’s OS version.
     mac_deployment_target = "10.9"
   }
+} else if (mini_chromium_is_linux) {
+  declare_args() {
+    # Path to the Clang toolchain. If unset, uses the system-installed Clang.
+    clang_path = ""
+
+    # If set, link against libstdc++ statically.
+    link_libstdcpp_statically = false
+  }
 } else if (mini_chromium_is_fuchsia) {
   declare_args() {
     # Path to the Fuchsia Clang toolchain.
-    fuchsia_clang = "//third_party/fuchsia/clang/" + host_os + "-amd64"
+    clang_path = "//third_party/fuchsia/clang/" + host_os + "-amd64"
+  }
+} else if (mini_chromium_is_win) {
+  declare_args() {
+    # Path to the Windows toolchain. If "<autodetect>", discovery of the
+    # system-installed toolchain will be attempted. Otherwise,
+    # win_sdk\bin\SetEnv.cmd inside this path will be used to configure the
+    # Windows toolchain.
+    win_toolchain_path = "<autodetect>"
   }
 }
 
@@ -30,7 +46,7 @@ config("debug") {
 config("release") {
   defines = [ "NDEBUG" ]
 
-  if (mini_chromium_is_posix) {
+  if (mini_chromium_is_posix || mini_chromium_is_fuchsia) {
     cflags = [ "-O3" ]
     if (mini_chromium_is_mac) {
       ldflags = [ "-Wl,-dead_strip" ]
@@ -67,12 +83,13 @@ config("default") {
 
   asmflags = []
   ldflags = []
-  if (mini_chromium_is_posix) {
+  if (mini_chromium_is_posix || mini_chromium_is_fuchsia) {
     cflags = [
       "-Wall",
       "-Wendif-labels",
       "-Werror",
       "-Wextra",
+      "-Wextra-semi",
       "-Wno-missing-field-initializers",
       "-Wno-unused-parameter",
       "-Wsign-compare",
@@ -112,6 +129,28 @@ config("default") {
         common_flags += [ "--sysroot=" + sysroot_path ]
       }
     }
+
+    if (mini_chromium_is_mac) {
+      if (current_cpu == "x86") {
+        common_flags += ["-arch", "i386"]
+      } else if (current_cpu == "x64") {
+        common_flags += ["-arch", "x86_64"]
+      }
+    }
+
+    if (mini_chromium_is_fuchsia) {
+      common_flags += [
+        # The Fuchsia SDK no longer dumps everything in the sysroot, preferring
+        # the layout described in
+        # https://fuchsia.googlesource.com/docs/+/master/development/sdk/layout.md.
+        # Eventually /sysroot will be replaced by /pkg/system, but this work is
+        # not yet complete.
+        "-isystem",
+        rebase_path(fuchsia_sdk + "/pkg/fdio/include", root_build_dir),
+      ]
+
+      lib_dirs = [ fuchsia_sdk + "/arch/$target_cpu/lib" ]
+    }
   }
 
   if (mini_chromium_is_mac) {
@@ -128,29 +167,57 @@ config("default") {
       "/D_CRT_SECURE_NO_WARNINGS",
       "/D_HAS_EXCEPTIONS=0",
       "/D_UNICODE",
+      "/FS",
       "/W4",
       "/WX",
+      "/Zi",
+      "/bigobj",  # Support larger number of sections in obj file.
       "/wd4100",  # Unreferenced formal parameter.
       "/wd4127",  # Conditional expression is constant.
+      "/wd4324",  # Structure was padded due to alignment specifier.
       "/wd4351",  # New behavior: elements of array will be default initialized.
-      "/wd4530",  # Exceptions disabled.
-      "/wd4702",  # Unreachable code.
+      "/wd4577",  # 'noexcept' used with no exception handling mode specified.
       "/wd4996",  # 'X' was declared deprecated.
     ]
+
+    ldflags += [ "/DEBUG" ]
+
+    libs = [ "kernel32.lib" ]
   }
 
   if (mini_chromium_is_linux) {
     defines = [ "_FILE_OFFSET_BITS=64" ]
     common_flags += [ "-pthread" ]
+    # This is currently required by the clang toolchain build that DEPS uses
+    # from the Fuchsia team. Only a static libc++ is provided, and it requires
+    # both -ldl and -pthread. (-pthread was already needed by mini_chromium and
+    # Crashpad). Eventually, the clang build should automatically add these
+    # when needed, but it does not do that yet, so manually add libdl here for
+    # now.
+    libs = [ "dl" ]
+
+    if (link_libstdcpp_statically) {
+      # The sysroot being built against is based on Stretch, which is newer than
+      # the libstdc++ that's on Trusty (14.04) which is the Chromium minspec.
+      # This minspec determines what the available buildbots are. Chromium
+      # doesn't have a problem with libstdc++ despite this, because it links
+      # against a local copy of libc++ instead. As this build file only affects
+      # the standalone Crashpad build, when this flag is set link libstdc++
+      # statically to avoid the problem on the bots.
+      cflags += [ "-stdlib=libstdc++" ]
+      ldflags += [
+        "-rtlib=libgcc",
+        "-static-libstdc++",
+        "-stdlib=libstdc++",
+      ]
+    }
   }
 
   if (mini_chromium_is_fuchsia) {
     if (target_cpu == "arm64") {
-      cflags += [ "--target=aarch64-fuchsia" ]
-      ldflags += [ "--target=aarch64-fuchsia" ]
+      common_flags += [ "--target=aarch64-fuchsia" ]
     } else if (target_cpu == "x64") {
-      cflags += [ "--target=x86_64-fuchsia" ]
-      ldflags += [ "--target=x86_64-fuchsia" ]
+      common_flags += [ "--target=x86_64-fuchsia" ]
     } else {
       assert(false, "Unsupported architecture")
     }
@@ -159,11 +226,16 @@ config("default") {
     # be loaded in Fuchsia processes that expect POSIX-like file descriptor
     # semantics, even if they don’t explicitly reference anything in the fdio
     # library. To avoid inadvertently losing the runtime dependency, it must
-    # come before -Wl,--as-needed below.
-    ldflags += [ "-lfdio" ]
+    # come before -Wl,--as-needed below. fdio needs zircon (and zircon needs to
+    # be in every process anyway).
+    ldflags += [
+      "-lfdio",
+      "-lzircon",
+    ]
   }
 
-  if (mini_chromium_is_posix && !mini_chromium_is_mac) {
+  if ((mini_chromium_is_posix && !mini_chromium_is_mac) ||
+      mini_chromium_is_fuchsia) {
     cflags += [ "-fPIC" ]
     ldflags += [
       # This must follow Fuchsia’s fdio library above.
@@ -171,6 +243,10 @@ config("default") {
 
       "-Wl,-z,noexecstack",
     ]
+  }
+
+  if (mini_chromium_is_clang) {
+    cflags += [ "-Wimplicit-fallthrough" ]
   }
 
   cflags += common_flags
@@ -196,6 +272,18 @@ config("Wexit_time_destructors") {
   }
 }
 
+config("win_console") {
+  if (mini_chromium_is_win) {
+    ldflags = [ "/SUBSYSTEM:CONSOLE" ]
+  }
+}
+
+config("win_windowed") {
+  if (mini_chromium_is_win) {
+    ldflags = [ "/SUBSYSTEM:WINDOWS" ]
+  }
+}
+
 ################################################################################
 # TOOLCHAIN DEFINITIONS
 ################################################################################
@@ -204,11 +292,11 @@ toolchain("gcc_like_toolchain") {
   lib_switch = "-l"
   lib_dir_switch = "-L"
 
-  if (mini_chromium_is_fuchsia) {
-    cc = rebase_path(fuchsia_clang, root_build_dir) + "/bin/clang"
-    cxx = rebase_path(fuchsia_clang, root_build_dir) + "/bin/clang++"
+  if ((mini_chromium_is_linux || mini_chromium_is_fuchsia) && clang_path != "") {
+    cc = rebase_path(clang_path, root_build_dir) + "/bin/clang"
+    cxx = rebase_path(clang_path, root_build_dir) + "/bin/clang++"
     asm = cxx
-    ar = rebase_path(fuchsia_clang, root_build_dir) + "/bin/llvm-ar"
+    ar = rebase_path(clang_path, root_build_dir) + "/bin/llvm-ar"
     ld = cxx
   } else {
     cc = "clang"
@@ -304,8 +392,7 @@ toolchain("gcc_like_toolchain") {
       start_whole_flag = "-Wl,--whole-archive"
       end_whole_flag = "-Wl,--no-whole-archive "
     }
-    command =
-        "$ld -shared {{ldflags}} -o \"$sofile\" $soname_flag $start_whole_flag {{inputs}} {{solibs}} $end_whole_flag {{libs}}"
+    command = "$ld -shared {{ldflags}} -o \"$sofile\" $soname_flag $start_whole_flag {{inputs}} {{solibs}} $end_whole_flag {{libs}}"
     description = "SOLINK_MODULE $sofile"
 
     default_output_dir = "{{root_out_dir}}"
@@ -342,75 +429,124 @@ toolchain("gcc_like_toolchain") {
   }
 }
 
-toolchain("msvc_toolchain") {
-  # We don't support all the cross blah-de-blah that Chromium does here. The
-  # environment must be pre-setup by a vcvarsall.bat invocation. @rsp files are
-  # also not used, for simplicity, and because mini_chromium/Crashpad shouldn't
-  # require them in any configurations.
-  cc = "cl.exe"
-  cxx = "cl.exe"
-  ar = "lib.exe"
-  ld = "link.exe"
+if (mini_chromium_is_win) {
   helper_path = rebase_path("win_helper.py")
+  toolchain_data = exec_script(helper_path,
+                               [
+                                 "get-visual-studio-data",
+                                 rebase_path(root_build_dir),
+                                 rebase_path(win_toolchain_path),
+                               ],
+                               "scope")
 
-  tool("cc") {
-    depfile = "{{output}}.d"
-    command = "$cc /nologo /showIncludes {{defines}} {{include_dirs}} {{cflags}} {{cflags_c}} /c {{source}} /Fo{{output}}"
-    depsformat = "msvc"
-    description = "CC {{output}}"
-    outputs = [
-      "{{source_out_dir}}/{{label_name}}.{{source_name_part}}.obj",
-    ]
+  # Required arguments:
+  # - environment_file: Path to saved environment file (see win_helper.py).
+  # - current_cpu: The cpu to target with this toolchain.
+  template("msvc_toolchain") {
+    toolchain("msvc_toolchain_$target_name") {
+      # @rsp files are not used for simplicity, and because mini_chromium and
+      # Crashpad shouldn't require them in any configurations.
+      cc = "cl.exe"
+      cxx = "cl.exe"
+      ar = "lib.exe"
+      ld = "link.exe"
+      env = invoker.environment_file
+
+      tool("cc") {
+        depfile = "{{output}}.d"
+        pdbname = "{{target_out_dir}}/{{label_name}}_c.pdb"
+        command = "ninja -t msvc -e $env -- $cc /nologo /showIncludes {{defines}} {{include_dirs}} {{cflags}} {{cflags_c}} /c {{source}} /Fo{{output}} /Fd\"$pdbname\""
+        depsformat = "msvc"
+        description = "CC {{output}}"
+        outputs = [
+          "{{source_out_dir}}/{{label_name}}.{{source_name_part}}.obj",
+        ]
+      }
+
+      tool("cxx") {
+        depfile = "{{output}}.d"
+        pdbname = "{{target_out_dir}}/{{label_name}}_cc.pdb"
+        command = "ninja -t msvc -e $env -- $cxx /nologo /showIncludes {{defines}} {{include_dirs}} {{cflags}} {{cflags_c}} /c {{source}} /Fo{{output}} /Fd\"$pdbname\""
+        depsformat = "msvc"
+        description = "CXX {{output}}"
+        outputs = [
+          "{{source_out_dir}}/{{label_name}}.{{source_name_part}}.obj",
+        ]
+      }
+
+      tool("alink") {
+        command = "$python_path $helper_path link-wrapper $env $ar /nologo /out:{{output}} {{arflags}} {{inputs}}"
+        description = "AR {{output}}"
+        outputs = [
+          "{{output_dir}}/{{target_output_name}}{{output_extension}}",
+        ]
+        default_output_dir = "{{target_out_dir}}"
+        default_output_extension = ".lib"
+        output_prefix = ""
+      }
+
+      tool("solink_module") {
+        outputs = [
+          "{{output_dir}}/{{target_output_name}}{{output_extension}}",
+        ]
+        command = "$python_path $helper_path link-wrapper $env $ld /nologo /DLL /OUT:{{output}} {{ldflags}} {{inputs}} {{solibs}} {{libs}}"
+        description = "SOLINK_MODULE {{output}}"
+        default_output_dir = "{{root_out_dir}}"
+        default_output_extension = ".dll"
+      }
+
+      tool("link") {
+        outputs = [
+          "{{output_dir}}/{{target_output_name}}{{output_extension}}",
+        ]
+        command = "$python_path $helper_path link-wrapper $env $ld /nologo /OUT:{{output}} {{ldflags}} {{inputs}} {{solibs}} {{libs}}"
+        description = "LINK {{output}}"
+        default_output_dir = "{{root_out_dir}}"
+        default_output_extension = ".exe"
+      }
+
+      tool("asm") {
+        if (invoker.current_cpu == "arm64") {
+          ml = "armasm64.exe"
+          command = "$python_path $helper_path asm-wrapper $env $ml {{include_dirs}} {{asmflags}} -o {{output}} {{source}}"
+        } else {
+          if (invoker.current_cpu == "x86") {
+            ml = "ml.exe"
+          } else {
+            ml = "ml64.exe"
+          }
+          command = "$python_path $helper_path asm-wrapper $env $ml {{defines}} {{include_dirs}} {{asmflags}} /c /Fo{{output}} {{source}}"
+        }
+        description = "ASM {{output}}"
+        outputs = [
+          "{{source_out_dir}}/{{label_name}}.{{source_name_part}}.obj",
+        ]
+      }
+
+      tool("stamp") {
+        command = "$python_path $helper_path stamp {{output}}"
+        description = "STAMP {{output}}"
+      }
+
+      tool("copy") {
+        command = "cmd /c copy /y {{source}} {{output}} >nul"
+        description = "COPY {{source}} {{output}}"
+      }
+    }
   }
 
-  tool("cxx") {
-    depfile = "{{output}}.d"
-    command = "$cxx /nologo /showIncludes {{defines}} {{include_dirs}} {{cflags}} {{cflags_c}} /c {{source}} /Fo{{output}}"
-    depsformat = "msvc"
-    description = "CXX {{output}}"
-    outputs = [
-      "{{source_out_dir}}/{{label_name}}.{{source_name_part}}.obj",
-    ]
+  msvc_toolchain("x64") {
+    environment_file = toolchain_data.x64_environment_file
+    current_cpu = "x64"
   }
 
-  tool("alink") {
-    command = "$python_path $helper_path link-wrapper $ar /nologo /out:{{output}} {{arflags}} {{inputs}}"
-    description = "AR {{output}}"
-    outputs = [
-      "{{output_dir}}/{{target_output_name}}{{output_extension}}",
-    ]
-    default_output_dir = "{{target_out_dir}}"
-    default_output_extension = ".lib"
-    output_prefix = ""
+  msvc_toolchain("x86") {
+    environment_file = toolchain_data.x86_environment_file
+    current_cpu = "x86"
   }
 
-  tool("solink_module") {
-    outputs = [
-      "{{output_dir}}/{{target_output_name}}{{output_extension}}",
-    ]
-    command = "$python_path $helper_path link-wrapper $ld /nologo /DLL /OUT:{{output}} {{ldflags}} {{inputs}} {{solibs}} {{libs}}"
-    description = "SOLINK_MODULE {{output}}"
-    default_output_dir = "{{root_out_dir}}"
-    default_output_extension = ".dll"
-  }
-
-  tool("link") {
-    outputs = [
-      "{{output_dir}}/{{target_output_name}}{{output_extension}}",
-    ]
-    command = "$python_path $helper_path link-wrapper $ld /nologo /OUT:{{output}} {{ldflags}} {{inputs}} {{solibs}} {{libs}}"
-    description = "LINK {{output}}"
-    default_output_dir = "{{root_out_dir}}"
-    default_output_extension = ".exe"
-  }
-
-  tool("stamp") {
-    command = "$python_path $helper_path stamp {{output}}"
-    description = "STAMP {{output}}"
-  }
-
-  tool("copy") {
-    command = "cmd /c copy /y {{source}} {{output}} >nul"
-    description = "COPY {{source}} {{output}}"
+  msvc_toolchain("arm64") {
+    environment_file = toolchain_data.arm64_environment_file
+    current_cpu = "arm64"
   }
 }
